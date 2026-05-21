@@ -1,0 +1,193 @@
+import json
+import boto3
+import random
+import string
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+
+# Initialize DynamoDB client
+dynamodb = boto3.resource('dynamodb')
+table = dynamodb.Table('vpn_support_ticket')
+
+def lambda_handler(event, context):
+    """
+    AWS Lambda function for Bedrock agent to create support tickets in DynamoDB
+    Function name: agent-create-ticket
+    """
+    
+    try:
+        # Extract parameters from Bedrock agent event
+        parameters = event.get('parameters', [])
+        
+        # Convert parameters list to dictionary for easier access
+        param_dict = {}
+        for param in parameters:
+            param_dict[param['name']] = param['value']
+        
+        # Extract required parameters
+        employee_name = param_dict.get('employee_name')
+        issue_type = param_dict.get('issue_type')
+        description = param_dict.get('description')
+        
+        # Validate required parameters
+        if not employee_name or not issue_type or not description:
+            return {
+                'response': {
+                    'actionGroup': event['actionGroup'],
+                    'function': event['function'],
+                    'functionResponse': {
+                        'responseBody': {
+                            'TEXT': {
+                                'body': json.dumps({
+                                    'success': False,
+                                    'error': 'Missing required parameters: employee_name, issue_type, and description are all required'
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        
+        # Generate unique 6-digit ticket ID
+        ticket_id = generate_unique_ticket_id()
+        
+        # Get current UTC timestamp
+        reported_time = datetime.now(timezone.utc).isoformat()
+        
+        # Create ticket item
+        ticket_item = {
+            'ticket_id': ticket_id,
+            'employee_name': employee_name,
+            'issue_type': issue_type,
+            'description': description,
+            'reported_time': reported_time,
+            'status': 'open'
+        }
+        
+        # Insert item into DynamoDB
+        table.put_item(Item=ticket_item)
+        
+        # Return success response in Bedrock agent format
+        success_message = f"Support ticket {ticket_id} has been successfully created for {employee_name}. Issue type: {issue_type}. Status: open"
+        
+        return {
+            'response': {
+                'actionGroup': event['actionGroup'],
+                'function': event['function'],
+                'functionResponse': {
+                    'responseBody': {
+                        'TEXT': {
+                            'body': json.dumps({
+                                'success': True,
+                                'ticket_id': ticket_id,
+                                'message': success_message,
+                                'details': {
+                                    'employee_name': employee_name,
+                                    'issue_type': issue_type,
+                                    'status': 'open',
+                                    'reported_time': reported_time
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        
+    except ClientError as e:
+        # Handle DynamoDB errors
+        error_message = f"Database error: {str(e)}"
+        print(f"DynamoDB ClientError: {error_message}")
+        
+        return {
+            'response': {
+                'actionGroup': event.get('actionGroup', 'unknown'),
+                'function': event.get('function', 'unknown'),
+                'functionResponse': {
+                    'responseBody': {
+                        'TEXT': {
+                            'body': json.dumps({
+                                'success': False,
+                                'error': error_message
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        
+    except Exception as e:
+        # Handle unexpected errors
+        error_message = f"Unexpected error occurred: {str(e)}"
+        print(f"Unexpected error: {error_message}")
+        
+        return {
+            'response': {
+                'actionGroup': event.get('actionGroup', 'unknown'),
+                'function': event.get('function', 'unknown'),
+                'functionResponse': {
+                    'responseBody': {
+                        'TEXT': {
+                            'body': json.dumps({
+                                'success': False,
+                                'error': error_message
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+def generate_unique_ticket_id():
+    """
+    Generate a unique 6-digit ticket ID starting with 'T-'
+    Format: T-XXXXXX where X is a random digit
+    """
+    max_attempts = 10
+    
+    for attempt in range(max_attempts):
+        # Generate 6 random digits
+        random_digits = ''.join(random.choices(string.digits, k=6))
+        ticket_id = f"T-{random_digits}"
+        
+        try:
+            # Check if ticket ID already exists
+            response = table.get_item(Key={'ticket_id': ticket_id})
+            
+            # If item doesn't exist, this ticket_id is unique
+            if 'Item' not in response:
+                return ticket_id
+                
+        except ClientError as e:
+            print(f"Error checking ticket ID uniqueness: {str(e)}")
+            # If there's an error checking, continue to next attempt
+            continue
+    
+    # If we couldn't generate a unique ID after max attempts, use timestamp
+    timestamp_suffix = str(int(datetime.now().timestamp()))[-6:]
+    return f"T-{timestamp_suffix}"
+
+# Example of expected event structure from Bedrock agent:
+"""
+{
+    "actionGroup": "support-ticket-actions",
+    "function": "create_ticket",
+    "parameters": [
+        {
+            "name": "employee_name",
+            "type": "string",
+            "value": "John Doe"
+        },
+        {
+            "name": "issue_type",
+            "type": "string",
+            "value": "VPN Connection"
+        },
+        {
+            "name": "description",
+            "type": "string",
+            "value": "Unable to connect to VPN from home office"
+        }
+    ]
+}
+"""

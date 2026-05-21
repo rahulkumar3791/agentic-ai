@@ -1,0 +1,297 @@
+import json
+import boto3
+import logging
+from datetime import datetime
+from typing import Dict, Any
+from botocore.exceptions import ClientError
+
+# Configure logging
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# Initialize DynamoDB client
+dynamodb = boto3.resource('dynamodb')
+
+# DynamoDB table reference
+VPN_USER_TABLE = 'vpn_user_access'
+
+def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    """
+    Main Lambda handler for VPN user provisioning.
+    Creates a new VPN user in the vpn_user_access table.
+    
+    Args:
+        event: Lambda event containing function name and parameters (Bedrock format)
+        context: Lambda context object
+        
+    Returns:
+        Dict containing the response in Bedrock-compatible format
+    """
+    
+    logger.info(f"Received event: {json.dumps(event, default=str)}")
+    
+    try:
+        # Extract function name from event
+        function_name = event.get('function')
+        
+        if not function_name:
+            return create_bedrock_error_response(
+                error_code="MISSING_FUNCTION",
+                message="Function name not specified in event"
+            )
+        
+        # Parse Bedrock parameters format
+        parsed_params = parse_bedrock_parameters(event.get('parameters', []))
+        logger.info(f"Parsed parameters: {parsed_params}")
+        
+        # Route to appropriate function
+        if function_name == 'provision_vpn_user':
+            return handle_provision_vpn_user(parsed_params)
+        else:
+            return create_bedrock_error_response(
+                error_code="INVALID_FUNCTION",
+                message=f"Unknown function: {function_name}"
+            )
+            
+    except Exception as e:
+        logger.error(f"Unexpected error in lambda_handler: {str(e)}")
+        return create_bedrock_error_response(
+            error_code="INTERNAL_ERROR",
+            message="An unexpected error occurred"
+        )
+
+def parse_bedrock_parameters(parameters: list) -> Dict[str, Any]:
+    """
+    Parse Bedrock parameters format into a dictionary.
+    
+    Args:
+        parameters: List of parameter objects from Bedrock event
+        
+    Returns:
+        Dict with parameter names as keys and values as values
+    """
+    
+    parsed = {}
+    
+    for param in parameters:
+        if isinstance(param, dict) and 'name' in param and 'value' in param:
+            parsed[param['name']] = param['value']
+    
+    return parsed
+
+def handle_provision_vpn_user(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Handle provision_vpn_user function calls.
+    
+    Args:
+        params: Parsed parameters containing employee_name and employee_id
+        
+    Returns:
+        Dict containing user provisioning confirmation in Bedrock format
+    """
+    
+    try:
+        # Extract and validate parameters
+        employee_name = params.get('employee_name')
+        employee_id = params.get('employee_id')
+        
+        # Validate required parameters
+        if not employee_name:
+            return create_bedrock_error_response(
+                error_code="MISSING_PARAMETER",
+                message="employee_name parameter is required"
+            )
+        
+        if not employee_id:
+            return create_bedrock_error_response(
+                error_code="MISSING_PARAMETER",
+                message="employee_id parameter is required"
+            )
+        
+        # Validate parameter types
+        if not isinstance(employee_name, str) or len(employee_name.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="employee_name must be a non-empty string"
+            )
+        
+        if not isinstance(employee_id, str) or len(employee_id.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="employee_id must be a non-empty string"
+            )
+        
+        # Call the provision_vpn_user function
+        result = provision_vpn_user(employee_name.strip(), employee_id.strip())
+        
+        logger.info(f"VPN user provisioning completed for employee: {employee_name}")
+        
+        # Return Bedrock-compatible response
+        return {
+            "messageVersion": "1.0",
+            "response": {
+                "actionGroup": "VPNUserProvisioning", 
+                "function": "provision_vpn_user",
+                "functionResponse": {
+                    "responseBody": {
+                        "TEXT": {
+                            "body": json.dumps(result)
+                        }
+                    }
+                }
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in handle_provision_vpn_user: {str(e)}")
+        return create_bedrock_error_response(
+            error_code="PROVISION_USER_ERROR",
+            message="Failed to provision VPN user"
+        )
+
+def provision_vpn_user(employee_name: str, employee_id: str) -> Dict[str, Any]:
+    """
+    Provision a new VPN user in the vpn_user_access table.
+    
+    Args:
+        employee_name: Name of the employee to provision
+        employee_id: Employee ID
+        
+    Returns:
+        Dict containing provisioning confirmation with was_reactivated logic
+    """
+    
+    try:
+        # Get DynamoDB table
+        table = dynamodb.Table(VPN_USER_TABLE)
+        
+        # Generate email by appending @acmecorp.com to employee_name
+        email = f"{employee_name}@acmecorp.com"
+        
+        # Generate timestamp
+        created_date = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        
+        logger.info(f"Provisioning VPN user: {employee_name} with ID: {employee_id}")
+        
+        # Check if user already exists
+        get_response = table.get_item(
+            Key={'employee_name': employee_name}
+        )
+        
+        was_reactivated = False  # Track if we reactivated existing user
+        
+        if 'Item' in get_response:
+            # User already exists - check their current status
+            existing_item = get_response['Item']
+            current_status = existing_item.get('status', 'inactive')
+            
+            logger.info(f"User {employee_name} already exists with status: {current_status}")
+            
+            # If user exists but is inactive, reactivate them
+            if current_status == 'inactive':
+                logger.info(f"Reactivating inactive user: {employee_name}")
+                
+                table.update_item(
+                    Key={'employee_name': employee_name},
+                    UpdateExpression='SET #status = :status',
+                    ExpressionAttributeNames={'#status': 'status'},
+                    ExpressionAttributeValues={':status': 'active'}
+                )
+                
+                was_reactivated = True
+                
+                return {
+                    "success": True,
+                    "employee_name": employee_name,
+                    "employee_id": existing_item.get('employee_id', employee_id),
+                    "email": existing_item.get('email', email),
+                    "department": existing_item.get('department', 'Engineering'),
+                    "status": "active",
+                    "created_date": existing_item.get('created_date', created_date),
+                    "was_reactivated": was_reactivated,
+                    "message": "User reactivated successfully"
+                }
+            else:
+                # User already exists and is active
+                return {
+                    "success": True,
+                    "employee_name": employee_name,
+                    "employee_id": existing_item.get('employee_id', employee_id),
+                    "email": existing_item.get('email', email),
+                    "department": existing_item.get('department', 'Engineering'),
+                    "status": current_status,
+                    "created_date": existing_item.get('created_date', created_date),
+                    "was_reactivated": was_reactivated,
+                    "message": "User already exists and is active"
+                }
+        
+        # Create new VPN user record
+        table.put_item(
+            Item={
+                'employee_name': employee_name,
+                'employee_id': employee_id,
+                'email': email,
+                'department': 'Engineering',  # Hard-coded as requested
+                'status': 'active',
+                'created_date': created_date
+            }
+        )
+        
+        logger.info(f"Successfully provisioned new VPN user: {employee_name}")
+        
+        return {
+            "success": True,
+            "employee_name": employee_name,
+            "employee_id": employee_id,
+            "email": email,
+            "department": "Engineering",
+            "status": "active",
+            "created_date": created_date,
+            "was_reactivated": was_reactivated,
+            "message": "VPN user successfully provisioned"
+        }
+        
+    except ClientError as e:
+        logger.error(f"DynamoDB error in provision_vpn_user: {e.response['Error']['Code']} - {e.response['Error']['Message']}")
+        raise Exception(f"Database error while provisioning VPN user: {str(e)}")
+    except Exception as e:
+        logger.error(f"Unexpected error in provision_vpn_user: {str(e)}")
+        raise
+
+def create_bedrock_error_response(error_code: str, message: str) -> Dict[str, Any]:
+    """
+    Create a standardized error response for Bedrock compatibility.
+    
+    Args:
+        error_code: Unique error code for the error type
+        message: Human-readable error message
+        
+    Returns:
+        Dict containing standardized error response in Bedrock format
+    """
+    
+    error_response = {
+        "messageVersion": "1.0",
+        "response": {
+            "actionGroup": "VPNUserProvisioning",
+            "function": "error", 
+            "functionResponse": {
+                "responseBody": {
+                    "TEXT": {
+                        "body": json.dumps({
+                            "error": {
+                                "code": error_code,
+                                "message": message,
+                                "timestamp": datetime.utcnow().isoformat()
+                            },
+                            "success": False
+                        })
+                    }
+                }
+            }
+        }
+    }
+    
+    logger.error(f"Error response: {error_code} - {message}")
+    
+    return error_response

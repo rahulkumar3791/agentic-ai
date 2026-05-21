@@ -1,0 +1,445 @@
+import json
+import boto3
+import logging
+from datetime import datetime
+from typing import Dict, Any, Optional
+from botocore.exceptions import ClientError
+
+# Configure logging
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# Initialize DynamoDB client
+dynamodb = boto3.resource('dynamodb')
+
+# DynamoDB table references
+VPN_USER_TABLE = 'vpn_user_access'
+VPN_TICKET_TABLE = 'vpn_support_ticket'
+
+def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    """
+    Main Lambda handler for VPN management operations.
+    Routes requests to appropriate functions based on event['function'].
+    
+    Args:
+        event: Lambda event containing function name and parameters (Bedrock format)
+        context: Lambda context object
+        
+    Returns:
+        Dict containing the response in Bedrock-compatible format
+    """
+    
+    logger.info(f"Received event: {json.dumps(event, default=str)}")
+    
+    try:
+        # Extract function name from event
+        function_name = event.get('function')
+        
+        if not function_name:
+            return create_bedrock_error_response(
+                error_code="MISSING_FUNCTION",
+                message="Function name not specified in event"
+            )
+        
+        # Parse Bedrock parameters format
+        parsed_params = parse_bedrock_parameters(event.get('parameters', []))
+        logger.info(f"Parsed parameters: {parsed_params}")
+        
+        # Route to appropriate function
+        if function_name == 'check_vpn_user':
+            return handle_check_vpn_user(parsed_params)
+        elif function_name == 'update_ticket':
+            return handle_update_ticket(parsed_params)
+        else:
+            return create_bedrock_error_response(
+                error_code="INVALID_FUNCTION",
+                message=f"Unknown function: {function_name}"
+            )
+            
+    except Exception as e:
+        logger.error(f"Unexpected error in lambda_handler: {str(e)}")
+        return create_bedrock_error_response(
+            error_code="INTERNAL_ERROR",
+            message="An unexpected error occurred"
+        )
+
+def parse_bedrock_parameters(parameters: list) -> Dict[str, Any]:
+    """
+    Parse Bedrock parameters format into a dictionary.
+    
+    Args:
+        parameters: List of parameter objects from Bedrock event
+        
+    Returns:
+        Dict with parameter names as keys and values as values
+    """
+    
+    parsed = {}
+    
+    for param in parameters:
+        if isinstance(param, dict) and 'name' in param and 'value' in param:
+            parsed[param['name']] = param['value']
+    
+    return parsed
+
+def handle_check_vpn_user(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Handle check_vpn_user function calls.
+    
+    Args:
+        params: Parsed parameters containing employee_name
+        
+    Returns:
+        Dict containing VPN user access information in Bedrock format
+    """
+    
+    try:
+        # Extract and validate parameters
+        employee_name = params.get('employee_name')
+        
+        if not employee_name:
+            return create_bedrock_error_response(
+                error_code="MISSING_PARAMETER",
+                message="employee_name parameter is required"
+            )
+        
+        if not isinstance(employee_name, str) or len(employee_name.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="employee_name must be a non-empty string"
+            )
+        
+        # Call the check_vpn_user function
+        result = check_vpn_user(employee_name.strip())
+        
+        logger.info(f"VPN access check completed for employee: {employee_name}")
+        
+        # Return Bedrock-compatible response
+        return {
+            "messageVersion": "1.0",
+            "response": {
+                "actionGroup": "VPNUserManagement", 
+                "function": "check_vpn_user",
+                "functionResponse": {
+                    "responseBody": {
+                        "TEXT": {
+                            "body": json.dumps(result)
+                        }
+                    }
+                }
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in handle_check_vpn_user: {str(e)}")
+        return create_bedrock_error_response(
+            error_code="CHECK_USER_ERROR",
+            message="Failed to check VPN user access"
+        )
+
+def handle_update_ticket(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Handle update_ticket function calls.
+    
+    Args:
+        params: Parsed parameters containing ticket_id, status, and description
+        
+    Returns:
+        Dict containing ticket update confirmation in Bedrock format
+    """
+    
+    try:
+        # Extract and validate parameters
+        ticket_id = params.get('ticket_id')
+        status = params.get('status')
+        description = params.get('description', '')
+        
+        # Validate required parameters
+        if not ticket_id:
+            return create_bedrock_error_response(
+                error_code="MISSING_PARAMETER",
+                message="ticket_id parameter is required"
+            )
+        
+        if not status:
+            return create_bedrock_error_response(
+                error_code="MISSING_PARAMETER",
+                message="status parameter is required"
+            )
+        
+        # Validate parameter types
+        if not isinstance(ticket_id, str) or len(ticket_id.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="ticket_id must be a non-empty string"
+            )
+        
+        if not isinstance(status, str) or len(status.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="status must be a non-empty string"
+            )
+        
+        # Validate description parameter
+        if not isinstance(description, str) or len(description.strip()) == 0:
+            return create_bedrock_error_response(
+                error_code="INVALID_PARAMETER",
+                message="description must be a non-empty string"
+            )
+        
+        # Validate status values
+        valid_statuses = ['open', 'in_progress', 'resolved', 'closed', 'pending']
+        if status.lower() not in valid_statuses:
+            return create_bedrock_error_response(
+                error_code="INVALID_STATUS",
+                message=f"Status must be one of: {', '.join(valid_statuses)}"
+            )
+        
+        # Call the update_ticket function
+        result = update_ticket(ticket_id.strip(), status.strip().lower(), description.strip())
+        
+        logger.info(f"Ticket update completed for ticket_id: {ticket_id}")
+        
+        # Return Bedrock-compatible response
+        return {
+            "messageVersion": "1.0",
+            "response": {
+                "actionGroup": "VPNUserManagement", 
+                "function": "update_ticket",
+                "functionResponse": {
+                    "responseBody": {
+                        "TEXT": {
+                            "body": json.dumps(result)
+                        }
+                    }
+                }
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in handle_update_ticket: {str(e)}")
+        return create_bedrock_error_response(
+            error_code="UPDATE_TICKET_ERROR",
+            message="Failed to update ticket"
+        )
+
+def check_vpn_user(employee_name: str) -> Dict[str, Any]:
+    """
+    Check VPN access for a specific employee.
+    
+    Args:
+        employee_name: Name of the employee to check
+        
+    Returns:
+        Dict containing VPN access information
+    """
+    
+    try:
+        # Get DynamoDB table
+        table = dynamodb.Table(VPN_USER_TABLE)
+        
+        logger.info(f"Checking VPN access for employee: {employee_name}")
+        
+        # Query DynamoDB for employee VPN access
+        response = table.get_item(
+            Key={'employee_name': employee_name}
+        )
+        
+        if 'Item' in response:
+            item = response['Item']
+            status = item.get('status', 'inactive')
+            was_reactivated = False  # Track if we reactivated the user
+            
+            logger.info(f"Found VPN record for {employee_name}: status={status}")
+            
+            # If user is inactive, flip status to active
+            if status == "inactive":
+                logger.info(f"User {employee_name} is inactive, activating...")
+                
+                table.update_item(
+                    Key={'employee_name': employee_name},
+                    UpdateExpression='SET #status = :status',
+                    ExpressionAttributeNames={'#status': 'status'},
+                    ExpressionAttributeValues={':status': 'active'}
+                )
+                
+                status = "active"  # Update local variable for response
+                was_reactivated = True  # Mark as reactivated
+                logger.info(f"Successfully activated user {employee_name}")
+            
+            # Derive vpn_access from status
+            vpn_access = (status == "active")
+            
+            return {
+                "vpn_access": vpn_access,
+                "employee_name": employee_name,
+                "status": status,
+                "was_reactivated": was_reactivated
+            }
+        else:
+            # Employee not found in VPN access table
+            logger.info(f"No VPN record found for employee: {employee_name}")
+            
+            return {
+                "vpn_access": False,
+                "employee_name": employee_name,
+                "status": "inactive",
+                "was_reactivated": False
+            }
+            
+    except ClientError as e:
+        logger.error(f"DynamoDB error in check_vpn_user: {e.response['Error']['Code']} - {e.response['Error']['Message']}")
+        raise Exception(f"Database error while checking VPN user: {str(e)}")
+    except Exception as e:
+        logger.error(f"Unexpected error in check_vpn_user: {str(e)}")
+        raise
+
+def update_ticket(ticket_id: str, status: str, description_update: str) -> Dict[str, Any]:
+    """
+    Update a support ticket with new status and append to description.
+    
+    Args:
+        ticket_id: ID of the ticket to update
+        status: New status for the ticket
+        description_update: New information to append to the existing description
+        
+    Returns:
+        Dict containing ticket update confirmation
+    """
+    
+    try:
+        # Get DynamoDB table
+        table = dynamodb.Table(VPN_TICKET_TABLE)
+        
+        # Generate timestamp
+        updated_at = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        
+        logger.info(f"Updating ticket {ticket_id} with status: {status}")
+        
+        # Check if ticket exists first
+        get_response = table.get_item(
+            Key={'ticket_id': ticket_id}
+        )
+        
+        if 'Item' not in get_response:
+            # Ticket doesn't exist - this shouldn't happen in normal flow
+            logger.warning(f"Ticket {ticket_id} not found, cannot update description")
+            return {
+                "ticket_id": ticket_id,
+                "status": status,
+                "updated_at": updated_at,
+                "description": description_update,
+                "success": False,
+                "error": "Ticket not found"
+            }
+        
+        # Get existing description
+        existing_item = get_response['Item']
+        existing_description = existing_item.get('description', '')
+        
+        # Append new information to existing description with timestamp
+        appended_description = f"{existing_description}\n\n[UPDATE {updated_at}]: {description_update}"
+        
+        logger.info(f"Appending to ticket description. Original length: {len(existing_description)}, New length: {len(appended_description)}")
+        
+        # Update ticket with new status and appended description
+        table.update_item(
+            Key={'ticket_id': ticket_id},
+            UpdateExpression='SET #status = :status, #description = :description, updated_at = :updated_at',
+            ExpressionAttributeNames={
+                '#status': 'status',
+                '#description': 'description'
+            },
+            ExpressionAttributeValues={
+                ':status': status,
+                ':description': appended_description,
+                ':updated_at': updated_at
+            }
+        )
+        
+        logger.info(f"Successfully updated ticket {ticket_id}")
+        
+        return {
+            "ticket_id": ticket_id,
+            "status": status,
+            "updated_at": updated_at,
+            "description": appended_description,
+            "success": True
+        }
+        
+    except ClientError as e:
+        logger.error(f"DynamoDB error in update_ticket: {e.response['Error']['Code']} - {e.response['Error']['Message']}")
+        raise Exception(f"Database error while updating ticket: {str(e)}")
+    except Exception as e:
+        logger.error(f"Unexpected error in update_ticket: {str(e)}")
+        raise
+
+def create_bedrock_error_response(error_code: str, message: str) -> Dict[str, Any]:
+    """
+    Create a standardized error response for Bedrock compatibility.
+    
+    Args:
+        error_code: Unique error code for the error type
+        message: Human-readable error message
+        
+    Returns:
+        Dict containing standardized error response in Bedrock format
+    """
+    
+    error_response = {
+        "messageVersion": "1.0",
+        "response": {
+            "actionGroup": "VPNUserManagement",
+            "function": "error", 
+            "functionResponse": {
+                "responseBody": {
+                    "TEXT": {
+                        "body": json.dumps({
+                            "error": {
+                                "code": error_code,
+                                "message": message,
+                                "timestamp": datetime.utcnow().isoformat()
+                            },
+                            "success": False
+                        })
+                    }
+                }
+            }
+        }
+    }
+    
+    logger.error(f"Error response: {error_code} - {message}")
+    
+    return error_response
+
+def create_error_response(error_code: str, message: str, status_code: int) -> Dict[str, Any]:
+    """
+    Create a standardized error response for standard HTTP format (backward compatibility).
+    
+    Args:
+        error_code: Unique error code for the error type
+        message: Human-readable error message
+        status_code: HTTP status code
+        
+    Returns:
+        Dict containing standardized error response
+    """
+    
+    error_response = {
+        "statusCode": status_code,
+        "body": json.dumps({
+            "error": {
+                "code": error_code,
+                "message": message,
+                "timestamp": datetime.utcnow().isoformat()
+            },
+            "success": False
+        }),
+        "headers": {
+            "Content-Type": "application/json"
+        }
+    }
+    
+    logger.error(f"Error response: {error_code} - {message}")
+    
+    return error_response
